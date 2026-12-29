@@ -54,8 +54,14 @@ import {
   Palette,
   Eraser,
   LogOut,
+  Radio,
 } from 'lucide-react';
-import { REPLAY_INSTRUMENTS, mapToDerivSymbol } from '@/utils/derivFeed';
+import {
+  REPLAY_INSTRUMENTS,
+  mapToDerivSymbol,
+  subscribeDerivCandles,
+  DerivStreamStatus,
+} from '@/utils/derivFeed';
 
 export interface Demo2ThemeTokens {
   id: 'slate' | 'carbon' | 'daylight';
@@ -307,10 +313,17 @@ export default function Demo2ReplayStudio({
   const [loading, setLoading] = useState<boolean>(true);
   const [dataSource, setDataSource] = useState<string>('deriv');
 
-  // Playback state
+  // Playback & Live WebSocket Stream state
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speedMs, setSpeedMs] = useState<number>(650);
   const [isCutMode, setIsCutMode] = useState<boolean>(false);
+  const [isLiveMode, setIsLiveMode] = useState<boolean>(false);
+  const [liveStatus, setLiveStatus] = useState<DerivStreamStatus>('disconnected');
+  const [liveBar, setLiveBar] = useState<CandleData | null>(null);
+  const [liveTickCount, setLiveTickCount] = useState<number>(0);
+  const isLiveModeRef = useRef<boolean>(false);
+  isLiveModeRef.current = isLiveMode;
+  const skipNextFetchRef = useRef<boolean>(false);
 
   // MT5-Style Order Ticket State (Direct Price Levels for SL and TP)
   const [lots, setLots] = useState<string>('1.00');
@@ -945,8 +958,13 @@ export default function Demo2ReplayStudio({
   }, [symbol, timeframe, activeSession?.toEpoch]);
 
   useEffect(() => {
+    if (isLiveMode) return;
+    if (skipNextFetchRef.current) {
+      skipNextFetchRef.current = false;
+      return;
+    }
     fetchReplayCandles();
-  }, [fetchReplayCandles]);
+  }, [fetchReplayCandles, isLiveMode]);
 
   // Compute visible candles up to replayIndex
   const visibleCandles: CandleData[] = useMemo(() => {
@@ -993,9 +1011,10 @@ export default function Demo2ReplayStudio({
   }, [allCandles, replayIndex, timeframe]);
 
   const currentBar: CandleData | null = useMemo(() => {
+    if (isLiveMode && liveBar) return liveBar;
     if (!visibleCandles.length) return null;
     return visibleCandles[visibleCandles.length - 1] || null;
-  }, [visibleCandles]);
+  }, [isLiveMode, liveBar, visibleCandles]);
 
   const closePositionAt = useCallback(
     (
@@ -1108,6 +1127,14 @@ export default function Demo2ReplayStudio({
   const stepBackwardOneBar = useCallback(() => {
     const tfSec = TF_SECONDS[timeframe] || 900;
     setIsPlaying(false);
+    if (isLiveModeRef.current) {
+      skipNextFetchRef.current = true;
+      const snapshot = [...allCandlesRef.current];
+      setAllCandles(snapshot);
+      setLiveBar(null);
+      setIsLiveMode(false);
+      setLiveStatus('disconnected');
+    }
     setReplayIndex((prev) => {
       const next = Math.max(10, prev - 1);
       const bar = allCandlesRef.current[next];
@@ -1118,6 +1145,121 @@ export default function Demo2ReplayStudio({
       return next;
     });
   }, [timeframe]);
+
+  // Direct Browser -> Deriv Live WebSocket Stream (`subscribe: 1`)
+  useEffect(() => {
+    if (!isLiveMode) {
+      setLiveStatus('disconnected');
+      setLiveBar(null);
+      return;
+    }
+
+    setIsPlaying(false);
+    setLoading(true);
+    setLiveTickCount(0);
+    const tfSec = TF_SECONDS[timeframe] || 900;
+
+    const unsubscribe = subscribeDerivCandles({
+      symbol,
+      timeframe,
+      count: 600,
+      onStatusChange: (st) => {
+        setLiveStatus(st);
+      },
+      onHistory: (candles) => {
+        setLoading(false);
+        setDataSource('deriv-live');
+        for (const bar of candles) {
+          const existing = tfBarBankRef.current.get(bar.time);
+          if (!existing || tfSec <= existing.interval) {
+            tfBarBankRef.current.set(bar.time, { ...bar, interval: tfSec });
+          }
+        }
+        const lastIdx = Math.max(0, candles.length - 1);
+        const last = candles[lastIdx] || null;
+        if (last) {
+          simClockSecRef.current = last.time + tfSec;
+          simPriceRef.current = last.close;
+        }
+        allCandlesRef.current = candles;
+        setAllCandles(candles);
+        setReplayIndex(lastIdx);
+        setLiveBar(last);
+      },
+      onTick: (tick) => {
+        simClockSecRef.current = tick.time + tfSec;
+        simPriceRef.current = tick.close;
+        tfBarBankRef.current.set(tick.time, { ...tick, interval: tfSec });
+
+        // Update allCandlesRef in place; only trigger full array state update when a new candle opens
+        const arr = allCandlesRef.current;
+        if (arr.length > 0) {
+          const lastIdx = arr.length - 1;
+          if (arr[lastIdx].time === tick.time) {
+            arr[lastIdx] = tick;
+          } else if (tick.time > arr[lastIdx].time) {
+            const nextArr = [...arr, tick];
+            allCandlesRef.current = nextArr;
+            setAllCandles(nextArr);
+            setReplayIndex(nextArr.length - 1);
+          }
+        }
+
+        // Fast-path 60fps in-place Lightweight Charts update
+        if (candleSeriesRef.current && volumeSeriesRef.current) {
+          candleSeriesRef.current.update({
+            time: tick.time as Time,
+            open: tick.open,
+            high: tick.high,
+            low: tick.low,
+            close: tick.close,
+          });
+          const t = themeRef.current;
+          volumeSeriesRef.current.update({
+            time: tick.time as Time,
+            value: tick.volume,
+            color:
+              tick.close >= tick.open
+                ? t.id === 'daylight'
+                  ? 'rgba(21, 128, 61, 0.16)'
+                  : 'rgba(8, 153, 129, 0.16)'
+                : t.id === 'daylight'
+                ? 'rgba(185, 28, 28, 0.16)'
+                : 'rgba(242, 54, 69, 0.16)',
+          });
+        }
+
+        setLiveBar(tick);
+        setLiveTickCount((c) => c + 1);
+
+        // Evaluate live SL / TP triggers on active simulated position
+        const pos = activePositionRef.current;
+        if (pos && pos.symbol === symbol) {
+          if (pos.type === 'BUY') {
+            if (pos.slPrice > 0 && tick.low <= pos.slPrice) {
+              const isBe =
+                Math.abs(pos.slPrice - pos.entryPrice) <= 1 / Math.pow(10, symbolCfg.decimals);
+              closePositionAt(pos, pos.slPrice, tick.time, isBe ? 'BE' : 'SL');
+            } else if (pos.tpPrice > 0 && tick.high >= pos.tpPrice) {
+              closePositionAt(pos, pos.tpPrice, tick.time, 'TP');
+            }
+          } else {
+            if (pos.slPrice > 0 && tick.high >= pos.slPrice) {
+              const isBe =
+                Math.abs(pos.slPrice - pos.entryPrice) <= 1 / Math.pow(10, symbolCfg.decimals);
+              closePositionAt(pos, pos.slPrice, tick.time, isBe ? 'BE' : 'SL');
+            } else if (pos.tpPrice > 0 && tick.low <= pos.tpPrice) {
+              closePositionAt(pos, pos.tpPrice, tick.time, 'TP');
+            }
+          }
+        }
+      },
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [isLiveMode, symbol, timeframe, symbolCfg.decimals, closePositionAt]);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -1177,9 +1319,11 @@ export default function Demo2ReplayStudio({
     }
   }, [symbol, slPriceInput, tpPriceInput]);
 
+  const hasCandles = allCandles.length > 0;
+
   // Initialize Lightweight Chart ONCE per dataset/symbol
   useEffect(() => {
-    if (!chartContainerRef.current || allCandles.length === 0 || activeStudioTab !== 'chart') return;
+    if (!chartContainerRef.current || !hasCandles || activeStudioTab !== 'chart') return;
 
     const { decimals } = getSymbolConfig(symbol);
     const t = themeRef.current;
@@ -1285,6 +1429,13 @@ export default function Demo2ReplayStudio({
           simClockSecRef.current = bar.time + tfSec;
           simPriceRef.current = bar.close;
         }
+        if (isLiveModeRef.current) {
+          skipNextFetchRef.current = true;
+          setAllCandles([...candles]);
+          setLiveBar(null);
+          setIsLiveMode(false);
+          setLiveStatus('disconnected');
+        }
         setIsPlaying(false);
         setReplayIndex(foundIdx);
         setIsCutMode(false);
@@ -1321,7 +1472,7 @@ export default function Demo2ReplayStudio({
       markersPluginRef.current = null;
       priceLinesRef.current = [];
     };
-  }, [allCandles, symbol, activeStudioTab]);
+  }, [hasCandles, symbol, activeStudioTab]);
 
   // Dynamically apply theme colors
   useEffect(() => {
@@ -2217,6 +2368,51 @@ export default function Demo2ReplayStudio({
 
             <span style={{ color: theme.border }}>|</span>
 
+            {/* Live Deriv WebSocket Stream Toggle */}
+            <button
+              onClick={() => {
+                setIsPlaying(false);
+                setIsCutMode(false);
+                setIsLiveMode((prev) => !prev);
+              }}
+              className="px-2 py-0.5 rounded-xs text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+              style={{
+                backgroundColor: isLiveMode
+                  ? liveStatus === 'market_closed'
+                    ? 'rgba(245, 158, 11, 0.16)'
+                    : 'rgba(16, 185, 129, 0.18)'
+                  : theme.bg,
+                color: isLiveMode
+                  ? liveStatus === 'market_closed'
+                    ? '#F59E0B'
+                    : theme.bull
+                  : theme.muted,
+                border: `1px solid ${
+                  isLiveMode
+                    ? liveStatus === 'market_closed'
+                      ? '#F59E0B'
+                      : theme.bull
+                    : theme.border
+                }`,
+              }}
+              title="Toggle real-time Deriv WebSocket tick/candle stream (subscribe: 1)"
+            >
+              <Radio
+                className={`w-3 h-3 ${
+                  isLiveMode && liveStatus === 'live' ? 'animate-pulse' : ''
+                }`}
+              />
+              <span>
+                {isLiveMode
+                  ? liveStatus === 'connecting' || liveStatus === 'reconnecting'
+                    ? 'Connecting...'
+                    : liveStatus === 'market_closed'
+                    ? 'Mkt Closed'
+                    : 'LIVE WS'
+                  : 'Live Stream'}
+              </span>
+            </button>
+
             {/* Quick-Trade & Replay Dock Visibility Toggles */}
             <button
               onClick={() => {
@@ -2617,9 +2813,36 @@ export default function Demo2ReplayStudio({
                 style={{
                   ...MONO_STYLE,
                   backgroundColor: 'rgba(19, 23, 34, 0.75)',
-                  borderColor: theme.border,
+                  borderColor: isLiveMode && liveStatus === 'live' ? theme.bull : theme.border,
                 }}
               >
+                {isLiveMode && (
+                  <span
+                    className="px-1.5 py-0.2 rounded-xs text-[10px] font-semibold flex items-center gap-1"
+                    style={{
+                      backgroundColor:
+                        liveStatus === 'market_closed'
+                          ? 'rgba(245, 158, 11, 0.18)'
+                          : 'rgba(16, 185, 129, 0.18)',
+                      color: liveStatus === 'market_closed' ? '#F59E0B' : theme.bull,
+                    }}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        liveStatus === 'live'
+                          ? 'bg-emerald-400 animate-pulse'
+                          : 'bg-amber-400'
+                      }`}
+                    />
+                    <span>
+                      {liveStatus === 'live'
+                        ? `LIVE · ${liveTickCount}t`
+                        : liveStatus === 'market_closed'
+                        ? 'CLOSED'
+                        : 'WS...'}
+                    </span>
+                  </span>
+                )}
                 <span className="font-semibold" style={{ color: theme.text }}>
                   {symbol} · {timeframe}
                 </span>
@@ -3058,8 +3281,16 @@ export default function Demo2ReplayStudio({
                 <button
                   onClick={() => {
                     setIsPlaying(false);
-                    const resetIdx = Math.min(40, Math.max(10, Math.floor(allCandles.length * 0.2)));
-                    const bar = allCandles[resetIdx];
+                    if (isLiveModeRef.current) {
+                      skipNextFetchRef.current = true;
+                      setAllCandles([...allCandlesRef.current]);
+                      setLiveBar(null);
+                      setIsLiveMode(false);
+                      setLiveStatus('disconnected');
+                    }
+                    const candles = allCandlesRef.current;
+                    const resetIdx = Math.min(40, Math.max(10, Math.floor(candles.length * 0.2)));
+                    const bar = candles[resetIdx];
                     const tfSec = TF_SECONDS[timeframe] || 900;
                     if (bar) {
                       simClockSecRef.current = bar.time + tfSec;
@@ -3126,6 +3357,32 @@ export default function Demo2ReplayStudio({
                 >
                   <span>+1</span>
                   <SkipForward className="w-3.5 h-3.5" />
+                </button>
+
+                {/* Speed Selector / Go Live Switch */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setIsCutMode(false);
+                    setIsLiveMode((prev) => !prev);
+                  }}
+                  className="px-2.5 py-1 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer border transition"
+                  style={{
+                    backgroundColor: isLiveMode ? 'rgba(16, 185, 129, 0.18)' : theme.bg,
+                    color: isLiveMode ? theme.bull : theme.text,
+                    borderColor: isLiveMode ? theme.bull : theme.border,
+                  }}
+                  title={isLiveMode ? 'Exit Live Stream back to Bar Replay' : 'Connect Live Deriv WebSocket Stream'}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isLiveMode && liveStatus === 'live'
+                        ? 'bg-emerald-400 animate-pulse'
+                        : 'bg-neutral-500'
+                    }`}
+                  />
+                  <span>{isLiveMode ? 'LIVE' : 'Go Live'}</span>
                 </button>
 
                 {/* Speed Selector */}

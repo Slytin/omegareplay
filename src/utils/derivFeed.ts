@@ -183,7 +183,25 @@ export interface FetchDerivCandlesResult {
 }
 
 /**
- * Fetches OHLC candles from Deriv's live WebSocket API (`wss://ws.derivws.com/websockets/v3`)
+ * Resolves Deriv's active public market-data WebSocket URL.
+ * Defaults to `wss://api.derivws.com/trading/v1/options/ws/public` (replacing the retired
+ * `ws.derivws.com/websockets/v3` host), with optional `NEXT_PUBLIC_DERIV_WS_URL` override.
+ */
+export function getDerivPublicWsUrl(appId?: string): string {
+  if (process.env.NEXT_PUBLIC_DERIV_WS_URL) {
+    return process.env.NEXT_PUBLIC_DERIV_WS_URL;
+  }
+  if (process.env.NEXT_PUBLIC_DERIV_WS_HOST) {
+    const resolvedAppId = appId || process.env.NEXT_PUBLIC_DERIV_APP_ID || '1089';
+    return `wss://${process.env.NEXT_PUBLIC_DERIV_WS_HOST}/websockets/v3?app_id=${encodeURIComponent(
+      resolvedAppId
+    )}`;
+  }
+  return 'wss://api.derivws.com/trading/v1/options/ws/public';
+}
+
+/**
+ * Fetches OHLC candles from Deriv's live WebSocket API
  * with automatic caching to avoid rate-limiting.
  */
 export async function fetchDerivCandles({
@@ -222,8 +240,7 @@ export async function fetchDerivCandles({
     return null;
   }
 
-  const wsHost = process.env.NEXT_PUBLIC_DERIV_WS_HOST || 'red.derivws.com';
-  const wsUrl = `wss://${wsHost}/websockets/v3?app_id=${encodeURIComponent(appId)}`;
+  const wsUrl = getDerivPublicWsUrl(appId);
 
   return new Promise<FetchDerivCandlesResult | null>((resolve) => {
     let settled = false;
@@ -348,4 +365,252 @@ export async function fetchDerivCandles({
       }
     };
   });
+}
+
+export type DerivStreamStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'live'
+  | 'reconnecting'
+  | 'market_closed'
+  | 'error';
+
+export interface SubscribeDerivCandlesParams {
+  symbol: string;
+  timeframe: string;
+  count?: number;
+  appId?: string;
+  onHistory: (candles: DerivCandle[], derivSymbol: string) => void;
+  onTick: (candle: DerivCandle, derivSymbol: string) => void;
+  onStatusChange?: (status: DerivStreamStatus, detail?: string) => void;
+}
+
+function computePseudoVolume(open: number, high: number, low: number): number {
+  const range = Math.abs(high - low);
+  return Math.max(50, Math.round(120 + (range / Math.max(open * 0.0005, 0.00001)) * 80));
+}
+
+/**
+ * Subscribes directly from the browser (or runtime with global WebSocket) to Deriv's
+ * real-time OHLC candle stream (`subscribe: 1`), with 25s heartbeat pings, market-closed
+ * graceful fallback, and exponential-backoff auto-reconnect.
+ *
+ * Returns an `unsubscribe()` cleanup function.
+ */
+export function subscribeDerivCandles({
+  symbol,
+  timeframe,
+  count = 600,
+  appId,
+  onHistory,
+  onTick,
+  onStatusChange,
+}: SubscribeDerivCandlesParams): () => void {
+  if (typeof WebSocket === 'undefined') {
+    onStatusChange?.('error', 'WebSocket unavailable in current environment');
+    return () => {};
+  }
+
+  const derivSymbol = mapToDerivSymbol(symbol);
+  const granularity = getDerivGranularity(timeframe);
+  const wsUrl = getDerivPublicWsUrl(appId);
+
+  let disposed = false;
+  let ws: WebSocket | null = null;
+  let subscriptionId: string | null = null;
+  let pingInterval: ReturnType<typeof setInterval> | null = null;
+  let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempt = 0;
+  let marketClosedFallback = false;
+
+  const clearTimers = () => {
+    if (pingInterval) {
+      clearInterval(pingInterval);
+      pingInterval = null;
+    }
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+    }
+  };
+
+  const connect = () => {
+    if (disposed) return;
+    onStatusChange?.(reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
+
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      onStatusChange?.('error', err instanceof Error ? err.message : 'Failed to open WebSocket');
+      return;
+    }
+
+    ws.onopen = () => {
+      if (disposed || !ws) return;
+      reconnectAttempt = 0;
+
+      // 25s keepalive ping so Deriv does not close idle browser tabs
+      if (pingInterval) clearInterval(pingInterval);
+      pingInterval = setInterval(() => {
+        try {
+          if (ws && ws.readyState === 1) {
+            ws.send(JSON.stringify({ ping: 1 }));
+          }
+        } catch {
+          // ignore
+        }
+      }, 25000);
+
+      try {
+        ws.send(
+          JSON.stringify({
+            ticks_history: derivSymbol,
+            adjust_start_time: 1,
+            count: Math.min(Math.max(count, 40), 1000),
+            end: 'latest',
+            granularity,
+            style: 'candles',
+            subscribe: 1,
+          })
+        );
+      } catch {
+        onStatusChange?.('error', 'Failed to send subscription request');
+      }
+    };
+
+    ws.onmessage = (event) => {
+      if (disposed) return;
+      try {
+        const raw = typeof event.data === 'string' ? event.data : String(event.data);
+        const msg = JSON.parse(raw);
+
+        if (msg.msg_type === 'ping' || msg.ping) {
+          return;
+        }
+
+        if (msg.error) {
+          const code = String(msg.error.code || '');
+          const errMsg = String(msg.error.message || 'Deriv stream error');
+          // Weekend / market-closed fallback: fetch latest historical bars without subscribe
+          if (
+            !marketClosedFallback &&
+            (code === 'MarketIsClosed' || errMsg.toLowerCase().includes('market is presently closed'))
+          ) {
+            marketClosedFallback = true;
+            if (ws && ws.readyState === 1) {
+              ws.send(
+                JSON.stringify({
+                  ticks_history: derivSymbol,
+                  adjust_start_time: 1,
+                  count: Math.min(Math.max(count, 40), 1000),
+                  end: 'latest',
+                  granularity,
+                  style: 'candles',
+                })
+              );
+            }
+            onStatusChange?.('market_closed', errMsg);
+            return;
+          }
+          onStatusChange?.('error', errMsg);
+          return;
+        }
+
+        if (msg.subscription?.id) {
+          subscriptionId = String(msg.subscription.id);
+        }
+
+        // 1. Initial historical candle batch
+        if (Array.isArray(msg.candles) && msg.candles.length > 0) {
+          const byTime = new Map<number, DerivCandle>();
+          for (const c of msg.candles) {
+            const time = Number(c.epoch);
+            const open = Number(c.open);
+            const high = Number(c.high);
+            const low = Number(c.low);
+            const close = Number(c.close);
+            byTime.set(time, {
+              time,
+              open,
+              high,
+              low,
+              close,
+              volume: computePseudoVolume(open, high, low),
+            });
+          }
+          const sorted = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+          onHistory(sorted, derivSymbol);
+          onStatusChange?.(marketClosedFallback ? 'market_closed' : 'live');
+          return;
+        }
+
+        // 2. Real-time streaming OHLC tick update
+        if (msg.ohlc) {
+          if (msg.ohlc.id) {
+            subscriptionId = String(msg.ohlc.id);
+          }
+          const rawOpenTime = Number(msg.ohlc.open_time);
+          const time =
+            rawOpenTime > 0
+              ? rawOpenTime
+              : Math.floor(Number(msg.ohlc.epoch) / granularity) * granularity;
+          const open = Number(msg.ohlc.open);
+          const high = Number(msg.ohlc.high);
+          const low = Number(msg.ohlc.low);
+          const close = Number(msg.ohlc.close);
+
+          onStatusChange?.('live');
+          onTick(
+            {
+              time,
+              open,
+              high,
+              low,
+              close,
+              volume: computePseudoVolume(open, high, low),
+            },
+            derivSymbol
+          );
+        }
+      } catch {
+        // ignore malformed frame
+      }
+    };
+
+    ws.onerror = () => {
+      if (disposed) return;
+      // onclose handles reconnect scheduling
+    };
+
+    ws.onclose = () => {
+      clearTimers();
+      if (disposed || marketClosedFallback) return;
+      const delayMs = Math.min(8000, 1500 * Math.pow(2, reconnectAttempt));
+      reconnectAttempt += 1;
+      onStatusChange?.('reconnecting');
+      reconnectTimeout = setTimeout(() => {
+        connect();
+      }, delayMs);
+    };
+  };
+
+  connect();
+
+  return () => {
+    disposed = true;
+    clearTimers();
+    try {
+      if (ws) {
+        if (ws.readyState === 1 && subscriptionId) {
+          ws.send(JSON.stringify({ forget: subscriptionId }));
+        }
+        if (ws.readyState === 1 || ws.readyState === 0) {
+          ws.close(1000, 'unsubscribe');
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+    ws = null;
+  };
 }
