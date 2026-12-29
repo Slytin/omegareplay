@@ -7,9 +7,12 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "cf:build": "opennextjs-cloudflare build",
+    "cf:deploy": "opennextjs-cloudflare deploy",
     "mt5:api": "conda run -n trading_env python backend/main.py"
   },
   "dependencies": {
+    "@opennextjs/cloudflare": "^1.21.2",
     "lightweight-charts": "^5.2.1",
     "lucide-react": "^1.57.0",
     "next": "16.5.3",
@@ -24,6 +27,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.5.3",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "^5",
+    "wrangler": "^4.177.0"
   }
 }

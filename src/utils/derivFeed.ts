@@ -218,8 +218,7 @@ export async function fetchDerivCandles({
     };
   }
 
-  const WsImpl = typeof WebSocket !== 'undefined' ? WebSocket : null;
-  if (!WsImpl) {
+  if (typeof WebSocket === 'undefined') {
     return null;
   }
 
@@ -228,13 +227,14 @@ export async function fetchDerivCandles({
 
   return new Promise<FetchDerivCandlesResult | null>((resolve) => {
     let settled = false;
-    const finish = (val: FetchDerivCandlesResult | null, ws?: WebSocket) => {
+    const finish = (val: FetchDerivCandlesResult | null, sock?: WebSocket) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try {
-        if (ws && (ws.readyState === WsImpl.OPEN || ws.readyState === WsImpl.CONNECTING)) {
-          ws.close();
+        // 0 = CONNECTING, 1 = OPEN across Browser, Node.js, and Cloudflare Workers
+        if (sock && (sock.readyState === 1 || sock.readyState === 0)) {
+          sock.close(1000, 'done');
         }
       } catch {
         // ignore close errors
@@ -248,7 +248,7 @@ export async function fetchDerivCandles({
     }, 4500);
 
     try {
-      ws = new WsImpl(wsUrl);
+      ws = new WebSocket(wsUrl);
     } catch {
       finish(null);
       return;
@@ -280,7 +280,7 @@ export async function fetchDerivCandles({
         const msg = JSON.parse(raw);
 
         if (msg.error || !Array.isArray(msg.candles) || msg.candles.length === 0) {
-          if (useHistoricalWindow && !retriedLatest && ws.readyState === WsImpl.OPEN) {
+          if (useHistoricalWindow && !retriedLatest && ws.readyState === 1) {
             retriedLatest = true;
             ws.send(
               JSON.stringify({
